@@ -116,6 +116,8 @@ Usage: $reinstall_____ anolis      7|8|23
                        [--ssh-port    PORT]
                        [--web-port    PORT]
                        [--frpc-config PATH]
+                       [--preseed     PATH_OR_URL]  (only for Debian/Kali)
+                       [--add-initrd-file SOURCE_PATH_OR_URL:DEST] (repeatable; only for Debian/Kali/Alpine)
 
                        For Windows Only:
                        [--allow-ping]
@@ -4045,7 +4047,13 @@ build_nextos_cmdline() {
         # 如果要设置位数: video=800x600-16
         nextos_cmdline="lowmem/low=1 auto=true priority=critical"
         # nextos_cmdline+=" vga=788 video=800x600"
-        nextos_cmdline+=" url=$nextos_ks"
+        if [ -n "$custom_preseed_file" ]; then
+            nextos_cmdline+=" preseed/file=/preseed.cfg"
+        elif [ -n "$custom_preseed_url" ]; then
+            nextos_cmdline+=" url=$custom_preseed_url"
+        else
+            nextos_cmdline+=" url=$nextos_ks"
+        fi
         nextos_cmdline+=" mirror/http/hostname=${nextos_udeb_mirror%/*}"
         nextos_cmdline+=" mirror/http/directory=/${nextos_udeb_mirror##*/}"
         nextos_cmdline+=" base-installer/kernel/image=$nextos_kernel"
@@ -4977,6 +4985,39 @@ This script is outdated, please download reinstall.sh again.
         remove_useless_initrd_files
     fi
 
+    if [ -n "$custom_preseed_file" ]; then
+        if [ -d "$initrd_dir/preseed.cfg" ] && ! [ -L "$initrd_dir/preseed.cfg" ]; then
+            error_and_exit "Cannot replace initrd preseed.cfg: destination is a directory"
+        fi
+        rm -f -- "$initrd_dir/preseed.cfg"
+        cp -- "$custom_preseed_file" "$initrd_dir/preseed.cfg"
+    fi
+
+    for i in "${!custom_initrd_sources[@]}"; do
+        initrd_file_destination=${custom_initrd_destinations[$i]}
+        initrd_file_parent=${initrd_file_destination%/*}
+        initrd_file_name=${initrd_file_destination##*/}
+        initrd_file_parent=${initrd_file_parent#/}
+        initrd_file_dir=$initrd_dir
+
+        IFS=/ read -ra initrd_file_parent_parts <<<"$initrd_file_parent"
+        for initrd_file_part in "${initrd_file_parent_parts[@]}"; do
+            [ -n "$initrd_file_part" ] || continue
+            initrd_file_dir+=/$initrd_file_part
+            if [ -L "$initrd_file_dir" ] ||
+                { [ -e "$initrd_file_dir" ] && ! [ -d "$initrd_file_dir" ]; }; then
+                error_and_exit "Unsafe initramfs destination: $initrd_file_destination"
+            fi
+            mkdir -p "$initrd_file_dir"
+        done
+
+        initrd_file_target=$initrd_file_dir/$initrd_file_name
+        if [ -e "$initrd_file_target" ] || [ -L "$initrd_file_target" ]; then
+            error_and_exit "Initramfs destination already exists: $initrd_file_destination"
+        fi
+        cp -p -- "${custom_initrd_sources[$i]}" "$initrd_file_target"
+    done
+
     if [ "$hold" = 0 ]; then
         info 'hold 0'
         echo "Edit $tmp if needed."
@@ -5405,6 +5446,8 @@ target-disk:
 EOF
 
     cat <<EOF |
+preseed:           debian kali
+add-initrd-file:   debian kali alpine
 installer          debian ubuntu centos almalinux rocky fedora kali arch gentoo aosc nixos fnos fygoos alpine
 ci                 debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse arch gentoo
 img:               debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse arch gentoo aosc
@@ -5701,6 +5744,75 @@ while true; do
 
         shift 2
         ;;
+    --preseed)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        [ -z "$custom_preseed_set" ] || error_and_exit "$1 can only be used once"
+        custom_preseed_set=1
+
+        case "$(to_lower <<<"$2")" in
+        http://* | https://*)
+            custom_preseed_url=$2
+            ;;
+        *)
+            if ! { preseed_file=$(get_unix_path "$2") && [ -f "$preseed_file" ]; }; then
+                error_and_exit "Preseed file not found: $2"
+            fi
+            custom_preseed_file=$(readlink -f "$preseed_file")
+            ;;
+        esac
+
+        shift 2
+        ;;
+    --add-initrd-file)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+
+        initrd_file_source=${2%:*}
+        initrd_file_destination=${2##*:}
+        initrd_file_url=
+        if [ "$initrd_file_source" = "$2" ] ||
+            [ -z "$initrd_file_source" ] ||
+            [ -z "$initrd_file_destination" ] ||
+            [[ "$initrd_file_source$initrd_file_destination" = *$'\n'* ]]; then
+            error_and_exit "Invalid value for $1: expected SOURCE_PATH_OR_URL:ABSOLUTE_DESTINATION"
+        fi
+
+        case "$(to_lower <<<"$initrd_file_source")" in
+        http://* | https://*)
+            initrd_file_url=$initrd_file_source
+            ;;
+        *)
+            initrd_file_source=$(get_unix_path "$initrd_file_source")
+            if ! { [ -f "$initrd_file_source" ] && initrd_file_source=$(readlink -f "$initrd_file_source"); }; then
+                error_and_exit "Initramfs source file not found: ${2%:*}"
+            fi
+            ;;
+        esac
+        case "$initrd_file_destination" in
+        /*) ;;
+        *) error_and_exit "Initramfs destination must be an absolute path: $initrd_file_destination" ;;
+        esac
+        case "/$initrd_file_destination/" in
+        *"/../"* | *"/./"*) error_and_exit "Invalid initramfs destination: $initrd_file_destination" ;;
+        esac
+        if [ "$initrd_file_destination" = / ] || [ "$initrd_file_destination" = */ ] ||
+            [[ "$initrd_file_destination" = *$'\n'* ]]; then
+            error_and_exit "Invalid initramfs destination: $initrd_file_destination"
+        fi
+        for existing_destination in "${custom_initrd_destinations[@]}"; do
+            [ "$existing_destination" != "$initrd_file_destination" ] ||
+                error_and_exit "Duplicate initramfs destination: $initrd_file_destination"
+        done
+        if [ -n "$initrd_file_url" ]; then
+            initrd_file_source="$tmp/custom-initrd-file-${#custom_initrd_sources[@]}"
+            if ! curl -fsSL "$initrd_file_url" -o "$initrd_file_source"; then
+                error_and_exit "Failed to download initramfs source file: $initrd_file_url"
+            fi
+        fi
+        custom_initrd_sources+=("$initrd_file_source")
+        custom_initrd_destinations+=("$initrd_file_destination")
+
+        shift 2
+        ;;
     --force-boot-mode)
         if ! { [ "$2" = bios ] || [ "$2" = efi ]; }; then
             error_and_exit "Invalid $1 value: $2"
@@ -5939,6 +6051,13 @@ EOF
         ;;
     esac
 done
+
+if [ -n "$custom_preseed_file" ]; then
+    for initrd_file_destination in "${custom_initrd_destinations[@]}"; do
+        [ "$initrd_file_destination" != /preseed.cfg ] ||
+            error_and_exit "--preseed conflicts with --add-initrd-file destination /preseed.cfg"
+    done
+fi
 
 # 检查必须的参数
 verify_os_args
